@@ -140,6 +140,32 @@ fn generate_config(path: &str) {
     println!("Generated config file at {}", path);
 }
 
+/// Replaces control characters (including ESC, CR and LF) and Unicode
+/// bidirectional controls with `?`, so text that comes from the system
+/// (process names, mount points) can't inject terminal escape sequences
+/// or fake log lines.
+fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || is_bidi_control(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+#[cfg(test)]
+mod sanitize_tests;
+
 fn get_usage_color(
     usage: f32,
     warning_threshold: f32,
@@ -176,7 +202,7 @@ fn create_progress_bar(usage: f32, warning: f32, critical: f32, use_colors: bool
 fn log_alert(message: &str, config: &Config) {
     if config.general.log_alerts {
         let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let log_entry = format!("[{}] ALERT: {}\n", timestamp, message);
+        let log_entry = format!("[{}] ALERT: {}\n", timestamp, sanitize(message));
 
         if let Err(e) = fs::OpenOptions::new()
             .append(true)
@@ -345,7 +371,10 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
         };
 
         check_and_alert(
-            &format!("Disk {}", disk.mount_point().display()),
+            &format!(
+                "Disk {}",
+                sanitize(&disk.mount_point().display().to_string())
+            ),
             disk_usage as f32,
             config.thresholds.disk_warning,
             config.thresholds.disk_critical,
@@ -354,7 +383,7 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
 
         println!(
             "Mount: {} {}",
-            disk.mount_point().display(),
+            sanitize(&disk.mount_point().display().to_string()),
             create_progress_bar(
                 disk_usage as f32,
                 config.thresholds.disk_warning,
@@ -386,7 +415,10 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
         println!(
             "{:<8} {:<20} {:<8} {:<10.1}MB",
             process.pid().to_string().color(cpu_color),
-            process.name().chars().take(20).collect::<String>(),
+            sanitize(process.name())
+                .chars()
+                .take(20)
+                .collect::<String>(),
             format!("{:.1}%", process.cpu_usage()).color(cpu_color),
             process.memory() as f64 / 1024.0 / 1024.0
         );
@@ -395,10 +427,10 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
     // System Information - ALWAYS SHOW
     println!("\n{}", "SYSTEM INFORMATION".cyan().bold());
     if let Some(name) = System::name() {
-        println!("OS:         {}", name);
+        println!("OS:         {}", sanitize(&name));
     }
     if let Some(hostname) = System::host_name() {
-        println!("Hostname:   {}", hostname);
+        println!("Hostname:   {}", sanitize(&hostname));
     }
 
     let uptime = System::uptime();

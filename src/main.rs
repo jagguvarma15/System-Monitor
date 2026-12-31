@@ -165,13 +165,34 @@ fn create_progress_bar(usage: f32, warning: f32, critical: f32, use_colors: bool
     }
 
     let width = 20;
-    let filled_length = (usage / 100.0 * width as f32) as usize;
+    // Usage can be above 100 (or NaN) when the system reports odd figures;
+    // clamp it so the bar never underflows.
+    let bar_usage = if usage.is_finite() {
+        usage.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let filled_length = ((bar_usage / 100.0 * width as f32) as usize).min(width);
     let empty_length = width - filled_length;
 
     let color = get_usage_color(usage, warning, critical, use_colors);
     let bar = "#".repeat(filled_length) + &"-".repeat(empty_length);
     format!("[{}] {:>6.1}%", bar.color(color), usage)
 }
+
+/// Some file systems report more available space than total space;
+/// never underflow.
+fn disk_used_space(total_space: u64, available_space: u64) -> u64 {
+    total_space.saturating_sub(available_space)
+}
+
+/// A refresh interval of 0 would make the monitor spin at 100% CPU.
+fn refresh_interval(config: &Config) -> Duration {
+    Duration::from_secs(config.general.refresh_interval.max(1))
+}
+
+#[cfg(test)]
+mod robustness_tests;
 
 fn log_alert(message: &str, config: &Config) {
     if config.general.log_alerts {
@@ -337,7 +358,7 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
     for disk in disks {
         let total_space = disk.total_space();
         let available_space = disk.available_space();
-        let used_space = total_space - available_space;
+        let used_space = disk_used_space(total_space, available_space);
         let disk_usage = if total_space > 0 {
             (used_space as f64 / total_space as f64) * 100.0
         } else {
@@ -373,7 +394,7 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
     // Process Information - ALWAYS SHOW TOP PROCESSES
     println!("\n{}", "TOP PROCESSES".cyan().bold());
     let mut processes: Vec<_> = sys.processes().values().collect();
-    processes.sort_by(|a, b| b.cpu_usage().partial_cmp(&a.cpu_usage()).unwrap());
+    processes.sort_by(|a, b| b.cpu_usage().total_cmp(&a.cpu_usage()));
 
     println!("{:<8} {:<20} {:<8} {:<10}", "PID", "NAME", "CPU%", "MEMORY");
     println!("{}", "-".repeat(50));
@@ -429,7 +450,7 @@ fn run_monitor(config: &Config, once: bool) {
             break;
         }
 
-        thread::sleep(Duration::from_secs(config.general.refresh_interval));
+        thread::sleep(refresh_interval(config));
     }
 }
 

@@ -1,4 +1,3 @@
-use chrono::Local;
 use clap::{Parser, Subcommand};
 use colored::*;
 use crossterm::{
@@ -175,7 +174,7 @@ fn create_progress_bar(usage: f32, warning: f32, critical: f32, use_colors: bool
 
 fn log_alert(message: &str, config: &Config) {
     if config.general.log_alerts {
-        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let timestamp = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S");
         let log_entry = format!("[{}] ALERT: {}\n", timestamp, message);
 
         if let Err(e) = fs::OpenOptions::new()
@@ -202,7 +201,7 @@ fn check_and_alert(name: &str, usage: f32, warning: f32, critical: f32, config: 
 }
 
 fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
-    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let timestamp = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S");
 
     if config.display.use_colors {
         print!("\x1B[2J\x1B[1;1H");

@@ -5,7 +5,7 @@ use crossterm::{
     execute,
     terminal::{Clear, ClearType},
 };
-use log::warn;
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path, thread, time::Duration};
 use sysinfo::{Disks, System};
@@ -30,9 +30,9 @@ struct Cli {
     #[arg(short, long)]
     quiet: bool,
 
-    /// Log file path
-    #[arg(short, long, default_value = "system_monitor.log")]
-    log_file: String,
+    /// Alert log file path (overrides `log_file` in the config)
+    #[arg(short, long)]
+    log_file: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -45,8 +45,14 @@ enum Commands {
     GenerateConfig,
 }
 
+#[cfg(test)]
+mod cli_tests;
+
 #[derive(Serialize, Deserialize, Debug)]
 struct Config {
+    /// Set from --quiet; not part of the config file.
+    #[serde(skip)]
+    quiet: bool,
     general: GeneralConfig,
     display: DisplayConfig,
     thresholds: ThresholdsConfig,
@@ -90,6 +96,7 @@ struct AlertsConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            quiet: false,
             general: GeneralConfig {
                 refresh_interval: 30,
                 log_alerts: true,
@@ -128,7 +135,7 @@ fn load_config(path: &str) -> Config {
         let file = fs::read_to_string(path).expect("Failed to read config file");
         toml::from_str(&file).expect("Failed to parse config file")
     } else {
-        println!("Config file not found. Using default settings.");
+        info!("Config file {} not found. Using default settings.", path);
         Config::default()
     }
 }
@@ -139,6 +146,32 @@ fn generate_config(path: &str) {
     fs::write(path, toml_config).expect("Failed to write config file");
     println!("Generated config file at {}", path);
 }
+
+/// Replaces control characters (including ESC, CR and LF) and Unicode
+/// bidirectional controls with `?`, so text that comes from the system
+/// (process names, mount points) can't inject terminal escape sequences
+/// or fake log lines.
+fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || is_bidi_control(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+#[cfg(test)]
+mod sanitize_tests;
 
 fn get_usage_color(
     usage: f32,
@@ -173,6 +206,12 @@ fn create_progress_bar(usage: f32, warning: f32, critical: f32, use_colors: bool
     format!("[{}] {:>6.1}%", bar.color(color), usage)
 }
 
+/// The line --quiet prints for an alert, cleaned like every other
+/// system-supplied text.
+fn quiet_alert_line(message: &str) -> String {
+    format!("ALERT: {}", sanitize(message))
+}
+
 fn log_alert(message: &str, config: &Config) {
     if config.general.log_alerts {
         let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -188,6 +227,10 @@ fn log_alert(message: &str, config: &Config) {
         }
     }
 
+    if config.quiet {
+        println!("{}", quiet_alert_line(message));
+    }
+
     warn!("{}", message);
 }
 
@@ -201,28 +244,42 @@ fn check_and_alert(name: &str, usage: f32, warning: f32, critical: f32, config: 
     }
 }
 
+/// Like println!, but prints nothing in quiet mode.
+macro_rules! out {
+    ($quiet:expr, $($arg:tt)*) => {
+        if !$quiet {
+            println!($($arg)*);
+        }
+    };
+}
+
 fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
 
-    if config.display.use_colors {
+    if config.quiet {
+        // Quiet mode: no screen, only the alert lines (see log_alert).
+    } else if config.display.use_colors {
         print!("\x1B[2J\x1B[1;1H");
     } else {
         execute!(std::io::stdout(), Clear(ClearType::All)).ok();
     }
 
-    println!(
+    out!(
+        config.quiet,
         "{}",
         "================================================"
             .blue()
             .bold()
     );
-    println!(
+    out!(
+        config.quiet,
         "{}",
         format!("       System Monitor - {}", timestamp)
             .blue()
             .bold()
     );
-    println!(
+    out!(
+        config.quiet,
         "{}",
         "================================================"
             .blue()
@@ -239,8 +296,9 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
         config,
     );
 
-    println!("\n{}", "CPU INFORMATION".cyan().bold());
-    println!(
+    out!(config.quiet, "\n{}", "CPU INFORMATION".cyan().bold());
+    out!(
+        config.quiet,
         "Overall Usage: {}",
         create_progress_bar(
             cpu_usage,
@@ -251,10 +309,11 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
     );
 
     if config.display.show_per_core_cpu {
-        println!("Per Core:");
+        out!(config.quiet, "Per Core:");
         for (i, cpu) in sys.cpus().iter().enumerate() {
             let core_usage = cpu.cpu_usage();
-            println!(
+            out!(
+                config.quiet,
                 "  Core {:2}: {}",
                 i,
                 create_progress_bar(
@@ -279,8 +338,9 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
         config,
     );
 
-    println!("\n{}", "MEMORY INFORMATION".cyan().bold());
-    println!(
+    out!(config.quiet, "\n{}", "MEMORY INFORMATION".cyan().bold());
+    out!(
+        config.quiet,
         "RAM Usage:  {}",
         create_progress_bar(
             memory_usage as f32,
@@ -289,15 +349,18 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
             config.display.use_colors
         )
     );
-    println!(
+    out!(
+        config.quiet,
         "Total:      {:.1} GB",
         total_memory as f64 / 1024.0 / 1024.0 / 1024.0
     );
-    println!(
+    out!(
+        config.quiet,
         "Used:       {:.1} GB",
         used_memory as f64 / 1024.0 / 1024.0 / 1024.0
     );
-    println!(
+    out!(
+        config.quiet,
         "Available:  {:.1} GB",
         sys.available_memory() as f64 / 1024.0 / 1024.0 / 1024.0
     );
@@ -319,7 +382,8 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
             config.thresholds.swap_critical,
             config,
         );
-        println!(
+        out!(
+            config.quiet,
             "Swap Usage: {}",
             create_progress_bar(
                 swap_usage as f32,
@@ -329,11 +393,11 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
             )
         );
     } else {
-        println!("Swap Usage: Not Available");
+        out!(config.quiet, "Swap Usage: Not Available");
     }
 
     // Disk Information - ALWAYS SHOW ALL DISKS
-    println!("\n{}", "DISK INFORMATION".cyan().bold());
+    out!(config.quiet, "\n{}", "DISK INFORMATION".cyan().bold());
     for disk in disks {
         let total_space = disk.total_space();
         let available_space = disk.available_space();
@@ -352,7 +416,8 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
             config,
         );
 
-        println!(
+        out!(
+            config.quiet,
             "Mount: {} {}",
             disk.mount_point().display(),
             create_progress_bar(
@@ -362,7 +427,8 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
                 config.display.use_colors
             )
         );
-        println!(
+        out!(
+            config.quiet,
             "  Total: {:.1} GB | Used: {:.1} GB | Free: {:.1} GB",
             total_space as f64 / 1024.0 / 1024.0 / 1024.0,
             used_space as f64 / 1024.0 / 1024.0 / 1024.0,
@@ -371,19 +437,27 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
     }
 
     // Process Information - ALWAYS SHOW TOP PROCESSES
-    println!("\n{}", "TOP PROCESSES".cyan().bold());
+    out!(config.quiet, "\n{}", "TOP PROCESSES".cyan().bold());
     let mut processes: Vec<_> = sys.processes().values().collect();
     processes.sort_by(|a, b| b.cpu_usage().partial_cmp(&a.cpu_usage()).unwrap());
 
-    println!("{:<8} {:<20} {:<8} {:<10}", "PID", "NAME", "CPU%", "MEMORY");
-    println!("{}", "-".repeat(50));
+    out!(
+        config.quiet,
+        "{:<8} {:<20} {:<8} {:<10}",
+        "PID",
+        "NAME",
+        "CPU%",
+        "MEMORY"
+    );
+    out!(config.quiet, "{}", "-".repeat(50));
 
     for process in processes
         .iter()
         .take(config.display.max_processes_to_display)
     {
         let cpu_color = get_usage_color(process.cpu_usage(), 50.0, 80.0, config.display.use_colors);
-        println!(
+        out!(
+            config.quiet,
             "{:<8} {:<20} {:<8} {:<10.1}MB",
             process.pid().to_string().color(cpu_color),
             process.name().chars().take(20).collect::<String>(),
@@ -393,26 +467,38 @@ fn display_system_info(sys: &System, disks: &Disks, config: &Config) {
     }
 
     // System Information - ALWAYS SHOW
-    println!("\n{}", "SYSTEM INFORMATION".cyan().bold());
+    out!(config.quiet, "\n{}", "SYSTEM INFORMATION".cyan().bold());
     if let Some(name) = System::name() {
-        println!("OS:         {}", name);
+        out!(config.quiet, "OS:         {}", name);
     }
     if let Some(hostname) = System::host_name() {
-        println!("Hostname:   {}", hostname);
+        out!(config.quiet, "Hostname:   {}", hostname);
     }
 
     let uptime = System::uptime();
     let uptime_hours = uptime / 3600;
     let uptime_minutes = (uptime % 3600) / 60;
-    println!("Uptime:     {}h {}m", uptime_hours, uptime_minutes);
-
-    let load_avg = System::load_average();
-    println!(
-        "Load Avg:   {:.2}, {:.2}, {:.2}",
-        load_avg.one, load_avg.five, load_avg.fifteen
+    out!(
+        config.quiet,
+        "Uptime:     {}h {}m",
+        uptime_hours,
+        uptime_minutes
     );
 
-    println!("\n{}", "Press Ctrl+C to exit...".bright_black());
+    let load_avg = System::load_average();
+    out!(
+        config.quiet,
+        "Load Avg:   {:.2}, {:.2}, {:.2}",
+        load_avg.one,
+        load_avg.five,
+        load_avg.fifteen
+    );
+
+    out!(
+        config.quiet,
+        "\n{}",
+        "Press Ctrl+C to exit...".bright_black()
+    );
 }
 
 fn run_monitor(config: &Config, once: bool) {
@@ -437,7 +523,11 @@ fn main() {
     env_logger::init();
 
     let cli = Cli::parse();
-    let config = load_config(&cli.config);
+    let mut config = load_config(&cli.config);
+    config.quiet = cli.quiet;
+    if let Some(log_file) = cli.log_file {
+        config.general.log_file = log_file;
+    }
 
     match cli.command {
         Some(Commands::GenerateConfig) => {

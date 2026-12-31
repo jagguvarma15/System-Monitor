@@ -123,6 +123,9 @@ impl Default for Config {
     }
 }
 
+#[cfg(test)]
+mod config_tests;
+
 fn load_config(path: &str) -> Config {
     if Path::new(path).exists() {
         let file = fs::read_to_string(path).expect("Failed to read config file");

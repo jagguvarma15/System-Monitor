@@ -89,13 +89,13 @@ Generate a configuration file to customize thresholds and display options:
 system-monitor generate-config
 ```
 
-This creates a `config.toml` file:
+This creates `config.toml` in your user config folder (for example `~/.config/system-monitor/config.toml` on Linux, or `~/Library/Application Support/system-monitor/config.toml` on macOS). Use `--config <path>` to choose another file, and `--force` to overwrite an existing one. A config file that other users can write to is refused. Alerts are logged to your user state or local data folder by default, in a file only you can read:
 
 ```toml
 [general]
 refresh_interval = 30
 log_alerts = true
-log_file = "system_monitor.log"
+log_file = "/home/you/.local/state/system-monitor/system_monitor.log"
 
 [display]
 show_progress_bars = true

@@ -7,7 +7,13 @@ use crossterm::{
 };
 use log::warn;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::Path, thread, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process, thread,
+    time::Duration,
+};
 use sysinfo::{Disks, System};
 
 #[derive(Parser)]
@@ -18,9 +24,9 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Configuration file path
-    #[arg(short, long, default_value = "config.toml")]
-    config: String,
+    /// Configuration file path [default: <user config dir>/system-monitor/config.toml]
+    #[arg(short, long)]
+    config: Option<PathBuf>,
 
     /// Run once and exit (no continuous monitoring)
     #[arg(short, long)]
@@ -42,7 +48,11 @@ enum Commands {
     /// Show system summary
     Summary,
     /// Generate sample config file
-    GenerateConfig,
+    GenerateConfig {
+        /// Overwrite the config file if it already exists
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -93,7 +103,7 @@ impl Default for Config {
             general: GeneralConfig {
                 refresh_interval: 30,
                 log_alerts: true,
-                log_file: "system_monitor.log".to_string(),
+                log_file: default_log_path().display().to_string(),
             },
 
             display: DisplayConfig {
@@ -123,22 +133,145 @@ impl Default for Config {
     }
 }
 
-fn load_config(path: &str) -> Config {
-    if Path::new(path).exists() {
-        let file = fs::read_to_string(path).expect("Failed to read config file");
-        toml::from_str(&file).expect("Failed to parse config file")
-    } else {
-        println!("Config file not found. Using default settings.");
-        Config::default()
+/// The config file lives in the user's config folder, not the current
+/// folder: run from a folder another user can write to (such as /tmp), a
+/// relative path would read their config.
+fn default_config_path() -> PathBuf {
+    dirs::config_dir()
+        .map(|dir| dir.join("system-monitor").join("config.toml"))
+        .unwrap_or_else(|| PathBuf::from("config.toml"))
+}
+
+/// The alert log lives in the user's state (or local data) folder.
+fn default_log_path() -> PathBuf {
+    dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .map(|dir| dir.join("system-monitor").join("system_monitor.log"))
+        .unwrap_or_else(|| PathBuf::from("system_monitor.log"))
+}
+
+/// Reads the config file, or returns None if there isn't one. A config
+/// file that other users can write to is refused: it chooses the log path.
+fn read_config(path: &Path) -> Result<Option<Config>, String> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read config file {}: {}",
+                path.display(),
+                e
+            ))
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "Refusing to use config file {}: it is writable by other users",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+    let file = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read config file {}: {}", path.display(), e))?;
+    toml::from_str(&file)
+        .map(Some)
+        .map_err(|e| format!("Failed to parse config file {}: {}", path.display(), e))
+}
+
+fn load_config(path: &Path) -> Config {
+    match read_config(path) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            println!("Config file not found. Using default settings.");
+            Config::default()
+        }
+        Err(message) => {
+            eprintln!("{}", message);
+            process::exit(1);
+        }
     }
 }
 
-fn generate_config(path: &str) {
+/// Writes a sample config. It never follows a symlink, and it won't
+/// overwrite an existing file unless `force` is set.
+fn write_sample_config(path: &Path, force: bool) -> std::io::Result<()> {
     let config = Config::default();
     let toml_config = toml::to_string_pretty(&config).expect("Failed to convert config to string");
-    fs::write(path, toml_config).expect("Failed to write config file");
-    println!("Generated config file at {}", path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    private_file_options(&mut options);
+    let mut file = options.open(path)?;
+    // The mode in private_file_options only applies when the file is
+    // created, so an overwrite with --force would keep an old 0644 file's
+    // mode. Set it explicitly.
+    restrict_to_owner(&file)?;
+    file.write_all(toml_config.as_bytes())
 }
+
+fn generate_config(path: &Path, force: bool) {
+    match write_sample_config(path, force) {
+        Ok(()) => println!("Generated config file at {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            eprintln!(
+                "Config file {} already exists. Use --force to overwrite it.",
+                path.display()
+            );
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Failed to write config file {}: {}", path.display(), e);
+            process::exit(1);
+        }
+    }
+}
+
+/// On Unix: create files readable only by their owner, and never follow
+/// a symlink at the final path component.
+#[cfg(unix)]
+fn private_file_options(options: &mut fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+}
+
+#[cfg(not(unix))]
+fn private_file_options(_options: &mut fs::OpenOptions) {}
+
+#[cfg(unix)]
+fn restrict_to_owner(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn append_to_log(path: &Path, entry: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.append(true).create(true);
+    private_file_options(&mut options);
+    options.open(path)?.write_all(entry.as_bytes())
+}
+
+#[cfg(all(test, unix))]
+mod file_tests;
 
 fn get_usage_color(
     usage: f32,
@@ -178,12 +311,7 @@ fn log_alert(message: &str, config: &Config) {
         let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
         let log_entry = format!("[{}] ALERT: {}\n", timestamp, message);
 
-        if let Err(e) = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&config.general.log_file)
-            .and_then(|mut file| file.write_all(log_entry.as_bytes()))
-        {
+        if let Err(e) = append_to_log(Path::new(&config.general.log_file), &log_entry) {
             eprintln!("Failed to write to log file: {}", e);
         }
     }
@@ -437,12 +565,18 @@ fn main() {
     env_logger::init();
 
     let cli = Cli::parse();
-    let config = load_config(&cli.config);
+    let config_path = cli.config.clone().unwrap_or_else(default_config_path);
+
+    // Generating a config doesn't need (or read) the existing one.
+    if let Some(Commands::GenerateConfig { force }) = cli.command {
+        generate_config(&config_path, force);
+        return;
+    }
+
+    let config = load_config(&config_path);
 
     match cli.command {
-        Some(Commands::GenerateConfig) => {
-            generate_config(&cli.config);
-        }
+        Some(Commands::GenerateConfig { .. }) => {}
         Some(Commands::Summary) => {
             let mut sys = System::new_all();
             let mut disks = Disks::new_with_refreshed_list();
